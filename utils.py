@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import imagehash
+import math
 
 from PIL import Image
 from scipy.fft import dctn
@@ -325,34 +326,38 @@ from pathlib import Path
 from typing import Any
 import numpy as np
 
+
 def _laplacian_variance(gray: np.ndarray) -> float:
     """Compute variance of a 3x3 discrete Laplacian on a 2D grayscale array."""
     if gray.shape[0] < 3 or gray.shape[1] < 3:
         return 0.0
+    kernel = np.array(
+        [[0.0, 1.0, 0.0],
+         [1.0, -4.0, 1.0],
+         [0.0, 1.0, 0.0]],
+        dtype=np.float64,
+    )
     padded = np.pad(gray.astype(np.float64), pad_width=1, mode="edge")
     windows = sliding_window_view(padded, (3, 3))
-    lap = np.tensordot(windows, LAPLACIAN_KERNEL, axes=([2, 3], [0, 1]))
+    lap = np.tensordot(windows, kernel, axes=([2, 3], [0, 1]))
     return float(np.var(lap))
 
 
 def check_image_quality(
     image_path: str | Path,
     *,
-    min_brightness: float = 40.0,
-    max_brightness: float = 215.0,
-    min_blur_var: float = 100.0,
-    min_contrast_std: float = 25.0,
-    max_clipped_ratio: float = 0.05,
-    min_size: tuple[int, int] = (224, 224),
-    max_aspect_ratio: float = 2.5,
+    min_brightness: float = 20.0,
+    max_brightness: float = 235.0,
+    min_blur_var: float = 8,
+    min_contrast_std: float = 10.0,
+    max_clipped_ratio: float = 0.25,
 ) -> dict[str, Any]:
-    """Evaluate an image for common dataset quality issues using Pillow and NumPy."""
+    """Evaluate visual image quality (brightness, blur, contrast, clipping)."""
     path = Path(image_path)
 
     try:
         with Image.open(path) as im:
             im = ImageOps.exif_transpose(im).convert("RGB")
-            width, height = im.size
             gray = np.asarray(im.convert("L"), dtype=np.float64)
     except (OSError, UnidentifiedImageError):
         return {
@@ -370,13 +375,7 @@ def check_image_quality(
     bright_clipped = float(np.mean(gray >= 250.0))
     total_clipped = dark_clipped + bright_clipped
 
-    aspect_ratio = max(width / max(height, 1), height / max(width, 1))
-
     reasons: list[str] = []
-    if width < min_size[0] or height < min_size[1]:
-        reasons.append("too_small")
-    if aspect_ratio > max_aspect_ratio:
-        reasons.append("extreme_aspect_ratio")
     if mean_brightness < min_brightness:
         reasons.append("too_dark")
     elif mean_brightness > max_brightness:
@@ -395,9 +394,6 @@ def check_image_quality(
         "is_valid": len(reasons) == 0,
         "reasons": reasons,
         "metrics": {
-            "width": width,
-            "height": height,
-            "aspect_ratio": round(aspect_ratio, 2),
             "brightness": round(mean_brightness, 2),
             "blur_laplacian_var": round(laplacian_var, 2),
             "contrast_std": round(contrast_std, 2),
@@ -406,3 +402,138 @@ def check_image_quality(
             "total_clipped_ratio": round(total_clipped, 4),
         },
     }
+
+
+MAX_PER_CATEGORY = 16  # cap grid size for readability; set to None to show every single image
+COLS = 4
+
+import math
+import matplotlib.pyplot as plt
+from PIL import Image, ImageOps
+
+METRIC_SORT_CONFIG: dict[str, tuple[str, bool]] = {
+    "blurry": ("blur_laplacian_var", True),                  # lowest variance = most blurry
+    "too_dark": ("brightness", True),                        # lowest brightness = darkest
+    "too_bright": ("brightness", False),                     # highest brightness = brightest
+    "low_contrast": ("contrast_std", True),                  # lowest std = flattest contrast
+    "underexposed_clipping": ("dark_clipped_ratio", False),  # highest ratio = most dark clipping
+    "overexposed_clipping": ("bright_clipped_ratio", False), # highest ratio = most bright clipping
+}
+
+
+def sort_category_subset(
+    df: pd.DataFrame,
+    reason: str,
+    *,
+    ascending: bool | None = None,
+) -> pd.DataFrame:
+    subset = df[df["reasons"] == reason].copy()
+    flags = [part.strip() for part in reason.split(",") if part.strip() and part.strip() != "none"]
+    primary_flag = flags[0] if flags else None
+
+    if primary_flag in METRIC_SORT_CONFIG:
+        col, default_asc = METRIC_SORT_CONFIG[primary_flag]
+        asc = default_asc if ascending is None else ascending
+        if col in subset.columns:
+            subset = subset.sort_values(col, ascending=asc, kind="mergesort")
+
+    return subset.reset_index(drop=True)
+
+
+def inspect_categories(
+    df: pd.DataFrame,
+    categories: list[str],
+    *,
+    max_per_category: int | None = MAX_PER_CATEGORY,
+    n_images: int | None = None,
+    from_end: bool = False,
+    ascending: bool | None = None,
+    cols: int = COLS,
+) -> dict[str, pd.DataFrame]:
+    limit = n_images if n_images is not None else max_per_category
+    sorted_results: dict[str, pd.DataFrame] = {}
+
+    for reason in categories:
+        sorted_subset = sort_category_subset(df, reason, ascending=ascending)
+        if sorted_subset.empty:
+            continue
+
+        sorted_results[reason] = sorted_subset
+
+        if limit is None:
+            rows_to_show = sorted_subset
+        elif from_end:
+            rows_to_show = sorted_subset.tail(limit)
+        else:
+            rows_to_show = sorted_subset.head(limit)
+
+        n_imgs = len(rows_to_show)
+        n_cols = min(cols, n_imgs)
+        n_rows = math.ceil(n_imgs / n_cols)
+
+        position_label = "last" if (from_end and limit is not None) else "first"
+        fig, axes = plt.subplots(n_rows, n_cols, figsize=(n_cols * 3.2, n_rows * 3.2), squeeze=False)
+        fig.suptitle(
+            f"Reason: {reason} (showing {position_label} {n_imgs} of {len(sorted_subset)} total)",
+            fontsize=12,
+            fontweight="bold",
+        )
+
+        for idx, (_, row) in enumerate(rows_to_show.iterrows()):
+            r_idx, c_idx = divmod(idx, n_cols)
+            ax = axes[r_idx][c_idx]
+            img_path = IMAGES_DIR / row["rel_path"]
+
+            with Image.open(img_path) as im:
+                im = ImageOps.exif_transpose(im).convert("RGB")
+                ax.imshow(im)
+
+            ax.set_title(
+                f"{row['filename']}\nb={row['brightness']:.0f} | blur={row['blur_laplacian_var']:.1f} | c={row['contrast_std']:.1f}",
+                fontsize=8,
+            )
+            ax.axis("off")
+
+        for idx in range(n_imgs, n_rows * n_cols):
+            r_idx, c_idx = divmod(idx, n_cols)
+            axes[r_idx][c_idx].axis("off")
+
+        plt.tight_layout()
+        plt.show()
+
+    return sorted_results
+
+def show_suspicious_images(df, start=0, n=30):
+
+    batch = df.iloc[start:start+n]
+
+    cols = 5
+    rows = math.ceil(len(batch) / cols)
+
+    fig, axes = plt.subplots(
+        rows, cols,
+        figsize=(18, rows * 3.5)
+    )
+
+    axes = np.array(axes).flatten()
+
+    for ax, (_, row) in zip(axes, batch.iterrows()):
+
+        img = Image.open(row["filepath"]).convert("RGB")
+
+        ax.imshow(img)
+        ax.axis("off")
+
+        ax.set_title(
+            f"Original: {row['given_class']}\n"
+            f"CLIP: {row['predicted_class']}\n"
+            f"CLIP score: {row['ai_confidence']:.3f}\n"
+            f"Original score: {row['given_label_probability']:.3f}",
+            fontsize=8
+        )
+
+    for ax in axes[len(batch):]:
+        ax.axis("off")
+
+    plt.tight_layout()
+    plt.show()
