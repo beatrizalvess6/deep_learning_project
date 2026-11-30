@@ -314,3 +314,91 @@ def find_perceptual_duplicate_pairs(phashes, threshold=4):
 
     return similar_pairs
 
+from pathlib import Path
+from typing import Any
+import cv2
+import numpy as np
+
+
+def check_image_quality(
+    image_path: str | Path,
+    *,
+    min_brightness: float = 40.0,
+    max_brightness: float = 215.0,
+    min_blur_var: float = 100.0,
+    min_contrast_std: float = 25.0,
+    max_clipped_ratio: float = 0.05,
+    min_size: tuple[int, int] = (224, 224),
+    max_aspect_ratio: float = 2.5,
+) -> dict[str, Any]:
+    """Evaluate an image for common dataset quality issues.
+
+    Returns a dictionary with `is_valid`, `reasons` (list of failure flags),
+    and raw `metrics` so you can inspect and tune thresholds on your dataset.
+    """
+    path = Path(image_path)
+    img_bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)
+
+    if img_bgr is None:
+        return {
+            "path": str(path),
+            "is_valid": False,
+            "reasons": ["unreadable_or_corrupt"],
+            "metrics": {},
+        }
+
+    height, width, _ = img_bgr.shape
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+
+    # 1. Brightness: mean intensity in [0, 255] (perceptual luminance option below)
+    mean_brightness = float(np.mean(gray))
+
+    # 2. Blur: variance of the Laplacian (lower = blurrier / fewer sharp edges)
+    laplacian_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+    # 3. Contrast: standard deviation of grayscale intensity
+    contrast_std = float(np.std(gray))
+
+    # 4. Clipping: fraction of near-black (<=5) or near-white (>=250) pixels
+    dark_clipped = float(np.mean(gray <= 5))
+    bright_clipped = float(np.mean(gray >= 250))
+    total_clipped = dark_clipped + bright_clipped
+
+    # 5. Dimensions & aspect ratio
+    aspect_ratio = max(width / max(height, 1), height / max(width, 1))
+
+    reasons: list[str] = []
+    if width < min_size[0] or height < min_size[1]:
+        reasons.append("too_small")
+    if aspect_ratio > max_aspect_ratio:
+        reasons.append("extreme_aspect_ratio")
+    if mean_brightness < min_brightness:
+        reasons.append("too_dark")
+    elif mean_brightness > max_brightness:
+        reasons.append("too_bright")
+    if laplacian_var < min_blur_var:
+        reasons.append("blurry")
+    if contrast_std < min_contrast_std:
+        reasons.append("low_contrast")
+    if dark_clipped > max_clipped_ratio:
+        reasons.append("underexposed_clipping")
+    if bright_clipped > max_clipped_ratio:
+        reasons.append("overexposed_clipping")
+
+    return {
+        "path": str(path),
+        "is_valid": len(reasons) == 0,
+        "reasons": reasons,
+        "metrics": {
+            "width": width,
+            "height": height,
+            "aspect_ratio": round(aspect_ratio, 2),
+            "brightness": round(mean_brightness, 2),
+            "blur_laplacian_var": round(laplacian_var, 2),
+            "contrast_std": round(contrast_std, 2),
+            "dark_clipped_ratio": round(dark_clipped, 4),
+            "bright_clipped_ratio": round(bright_clipped, 4),
+            "total_clipped_ratio": round(total_clipped, 4),
+        },
+    }
+
