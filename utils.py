@@ -14,6 +14,13 @@ import imagehash
 
 from PIL import Image
 from scipy.fft import dctn
+from pathlib import Path
+import random
+from typing import Any
+import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
+import pandas as pd
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 # 2. paths
 
@@ -316,8 +323,16 @@ def find_perceptual_duplicate_pairs(phashes, threshold=4):
 
 from pathlib import Path
 from typing import Any
-import cv2
 import numpy as np
+
+def _laplacian_variance(gray: np.ndarray) -> float:
+    """Compute variance of a 3x3 discrete Laplacian on a 2D grayscale array."""
+    if gray.shape[0] < 3 or gray.shape[1] < 3:
+        return 0.0
+    padded = np.pad(gray.astype(np.float64), pad_width=1, mode="edge")
+    windows = sliding_window_view(padded, (3, 3))
+    lap = np.tensordot(windows, LAPLACIAN_KERNEL, axes=([2, 3], [0, 1]))
+    return float(np.var(lap))
 
 
 def check_image_quality(
@@ -331,15 +346,15 @@ def check_image_quality(
     min_size: tuple[int, int] = (224, 224),
     max_aspect_ratio: float = 2.5,
 ) -> dict[str, Any]:
-    """Evaluate an image for common dataset quality issues.
-
-    Returns a dictionary with `is_valid`, `reasons` (list of failure flags),
-    and raw `metrics` so you can inspect and tune thresholds on your dataset.
-    """
+    """Evaluate an image for common dataset quality issues using Pillow and NumPy."""
     path = Path(image_path)
-    img_bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)
 
-    if img_bgr is None:
+    try:
+        with Image.open(path) as im:
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            width, height = im.size
+            gray = np.asarray(im.convert("L"), dtype=np.float64)
+    except (OSError, UnidentifiedImageError):
         return {
             "path": str(path),
             "is_valid": False,
@@ -347,24 +362,14 @@ def check_image_quality(
             "metrics": {},
         }
 
-    height, width, _ = img_bgr.shape
-    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-
-    # 1. Brightness: mean intensity in [0, 255] (perceptual luminance option below)
     mean_brightness = float(np.mean(gray))
-
-    # 2. Blur: variance of the Laplacian (lower = blurrier / fewer sharp edges)
-    laplacian_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-
-    # 3. Contrast: standard deviation of grayscale intensity
+    laplacian_var = _laplacian_variance(gray)
     contrast_std = float(np.std(gray))
 
-    # 4. Clipping: fraction of near-black (<=5) or near-white (>=250) pixels
-    dark_clipped = float(np.mean(gray <= 5))
-    bright_clipped = float(np.mean(gray >= 250))
+    dark_clipped = float(np.mean(gray <= 5.0))
+    bright_clipped = float(np.mean(gray >= 250.0))
     total_clipped = dark_clipped + bright_clipped
 
-    # 5. Dimensions & aspect ratio
     aspect_ratio = max(width / max(height, 1), height / max(width, 1))
 
     reasons: list[str] = []
@@ -401,4 +406,3 @@ def check_image_quality(
             "total_clipped_ratio": round(total_clipped, 4),
         },
     }
-
