@@ -327,6 +327,19 @@ from typing import Any
 import numpy as np
 
 
+MAX_PER_CATEGORY = 16  # cap grid size for readability; set to None to show every single image
+COLS = 4
+
+METRIC_SORT_CONFIG: dict[str, tuple[str, bool]] = {
+    "blurry": ("blur_laplacian_var", True),                  # lowest variance = most blurry
+    "too_dark": ("brightness", True),                        # lowest brightness = darkest
+    "too_bright": ("brightness", False),                     # highest brightness = brightest
+    "low_contrast": ("contrast_std", True),                  # lowest std = flattest contrast
+    "underexposed_clipping": ("dark_clipped_ratio", False),  # highest ratio = most dark clipping
+    "overexposed_clipping": ("bright_clipped_ratio", False), # highest ratio = most bright clipping
+}
+
+
 def _laplacian_variance(gray: np.ndarray) -> float:
     """Compute variance of a 3x3 discrete Laplacian on a 2D grayscale array."""
     if gray.shape[0] < 3 or gray.shape[1] < 3:
@@ -348,7 +361,7 @@ def check_image_quality(
     *,
     min_brightness: float = 20.0,
     max_brightness: float = 235.0,
-    min_blur_var: float = 8,
+    min_blur_var: float | None = None,
     min_contrast_std: float = 10.0,
     max_clipped_ratio: float = 0.25,
 ) -> dict[str, Any]:
@@ -380,7 +393,7 @@ def check_image_quality(
         reasons.append("too_dark")
     elif mean_brightness > max_brightness:
         reasons.append("too_bright")
-    if laplacian_var < min_blur_var:
+    if min_blur_var is not None and laplacian_var < min_blur_var:
         reasons.append("blurry")
     if contrast_std < min_contrast_std:
         reasons.append("low_contrast")
@@ -404,21 +417,43 @@ def check_image_quality(
     }
 
 
-MAX_PER_CATEGORY = 16  # cap grid size for readability; set to None to show every single image
-COLS = 4
+def apply_iqr_blur_threshold(
+    df: pd.DataFrame,
+    *,
+    method: str = "log_iqr",          # "log_iqr", "iqr", or "percentile"
+    iqr_multiplier: float = 1,
+    lower_quantile: float = 0.02,     # used when method="percentile" (e.g. bottom 2%)
+    blur_col: str = "blur_laplacian_var",
+    ) -> tuple[pd.DataFrame, float]:
+    """Flag blurry images using the lower IQR fence on blur_laplacian_var."""
+    out = df.copy()
+    if out.empty or blur_col not in out.columns:
+        out["is_valid"] = out.get("reasons", pd.Series(dtype=str)) == "none"
+        return out, 0.0
 
-import math
-import matplotlib.pyplot as plt
-from PIL import Image, ImageOps
+    valid_vals = out[blur_col].dropna().astype(float)
+    if valid_vals.empty:
+        blur_threshold = 0.0
+    else:
+        q1 = float(valid_vals.quantile(0.25))
+        q3 = float(valid_vals.quantile(0.75))
+        iqr = q3 - q1
+        blur_threshold = max(0.0, q1 - iqr_multiplier * iqr)
 
-METRIC_SORT_CONFIG: dict[str, tuple[str, bool]] = {
-    "blurry": ("blur_laplacian_var", True),                  # lowest variance = most blurry
-    "too_dark": ("brightness", True),                        # lowest brightness = darkest
-    "too_bright": ("brightness", False),                     # highest brightness = brightest
-    "low_contrast": ("contrast_std", True),                  # lowest std = flattest contrast
-    "underexposed_clipping": ("dark_clipped_ratio", False),  # highest ratio = most dark clipping
-    "overexposed_clipping": ("bright_clipped_ratio", False), # highest ratio = most bright clipping
-}
+    updated_reasons: list[str] = []
+    for reasons_str, blur_val in zip(out["reasons"], out[blur_col]):
+        parts = [
+            r.strip()
+            for r in str(reasons_str).split(",")
+            if r.strip() and r.strip() not in {"none", "blurry"}
+        ]
+        if pd.notna(blur_val) and float(blur_val) < blur_threshold:
+            parts.append("blurry")
+        updated_reasons.append(", ".join(parts) if parts else "none")
+
+    out["reasons"] = updated_reasons
+    out["is_valid"] = out["reasons"] == "none"
+    return out, blur_threshold
 
 
 def sort_category_subset(
@@ -427,7 +462,9 @@ def sort_category_subset(
     *,
     ascending: bool | None = None,
 ) -> pd.DataFrame:
-    subset = df[df["reasons"] == reason].copy()
+    subset = df[
+        df["reasons"].apply(lambda s: reason in [x.strip() for x in str(s).split(",")])
+    ].copy()
     flags = [part.strip() for part in reason.split(",") if part.strip() and part.strip() != "none"]
     primary_flag = flags[0] if flags else None
 
@@ -503,36 +540,31 @@ def inspect_categories(
 
     return sorted_results
 
-def show_suspicious_images(df, start=0, n=30):
 
-    batch = df.iloc[start:start+n]
+def show_suspicious_images(df: pd.DataFrame, start: int = 0, n: int = 30) -> None:
+    batch = df.iloc[start : start + n]
 
     cols = 5
     rows = math.ceil(len(batch) / cols)
 
-    fig, axes = plt.subplots(
-        rows, cols,
-        figsize=(18, rows * 3.5)
-    )
+    fig, axes = plt.subplots(rows, cols, figsize=(18, rows * 3.5), squeeze=False)
+    axes_flat = axes.flatten()
 
-    axes = np.array(axes).flatten()
-
-    for ax, (_, row) in zip(axes, batch.iterrows()):
-
-        img = Image.open(row["filepath"]).convert("RGB")
+    for ax, (_, row) in zip(axes_flat, batch.iterrows()):
+        with Image.open(row["filepath"]) as im:
+            img = ImageOps.exif_transpose(im).convert("RGB")
 
         ax.imshow(img)
         ax.axis("off")
-
         ax.set_title(
             f"Original: {row['given_class']}\n"
             f"CLIP: {row['predicted_class']}\n"
             f"CLIP score: {row['ai_confidence']:.3f}\n"
             f"Original score: {row['given_label_probability']:.3f}",
-            fontsize=8
+            fontsize=8,
         )
 
-    for ax in axes[len(batch):]:
+    for ax in axes_flat[len(batch) :]:
         ax.axis("off")
 
     plt.tight_layout()
