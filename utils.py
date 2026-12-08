@@ -1,27 +1,21 @@
-from pathlib import Path
-from PIL import Image
 from concurrent.futures import ThreadPoolExecutor
-import pandas as pd
-import matplotlib as plt
-import textwrap
 import hashlib
-from PIL import Image
-import imagehash
-import numpy as np
-import pandas as pd
-import matplotlib.pyplot as plt
-import imagehash
 import math
-
-from PIL import Image
-from scipy.fft import dctn
+import os
 from pathlib import Path
-import random
+import textwrap
 from typing import Any
+
+import cv2
+import imagehash
+import matplotlib as plt
+import matplotlib.pyplot as plt
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 import pandas as pd
 from PIL import Image, ImageOps, UnidentifiedImageError
+import torch
+
 
 # 2. paths
 
@@ -322,9 +316,6 @@ def find_perceptual_duplicate_pairs(phashes, threshold=4):
 
     return similar_pairs
 
-from pathlib import Path
-from typing import Any
-import numpy as np
 
 
 MAX_PER_CATEGORY = 16  # cap grid size for readability; set to None to show every single image
@@ -462,9 +453,13 @@ def sort_category_subset(
     *,
     ascending: bool | None = None,
 ) -> pd.DataFrame:
-    subset = df[
-        df["reasons"].apply(lambda s: reason in [x.strip() for x in str(s).split(",")])
-    ].copy()
+    if reason in df.columns and pd.api.types.is_bool_dtype(df[reason]):
+        subset = df[df[reason].fillna(False)].copy()
+    else:
+        subset = df[
+            df["reasons"].apply(lambda s: reason in [x.strip() for x in str(s).split(",")])
+        ].copy()
+
     flags = [part.strip() for part in reason.split(",") if part.strip() and part.strip() != "none"]
     primary_flag = flags[0] if flags else None
 
@@ -473,10 +468,10 @@ def sort_category_subset(
         asc = default_asc if ascending is None else ascending
         if col in subset.columns:
             subset = subset.sort_values(col, ascending=asc, kind="mergesort")
+    elif ascending is not None and "blur_laplacian_var" in subset.columns:
+        subset = subset.sort_values("blur_laplacian_var", ascending=ascending, kind="mergesort")
 
     return subset.reset_index(drop=True)
-
-
 def inspect_categories(
     df: pd.DataFrame,
     categories: list[str],
@@ -569,3 +564,65 @@ def show_suspicious_images(df: pd.DataFrame, start: int = 0, n: int = 30) -> Non
 
     plt.tight_layout()
     plt.show()
+
+def image_quality_score(path):
+    """Higher area + higher Laplacian variance (sharpness) = generally better quality."""
+    with Image.open(path) as img:
+        rgb = img.convert("RGB")
+        w, h = rgb.size
+        gray = np.asarray(rgb.convert("L"), dtype=np.float32)
+        # Approximate Laplacian sharpness via second differences
+        lap_var = float(np.var(gray[:-2, 1:-1] + gray[2:, 1:-1] + gray[1:-1, :-2] + gray[1:-1, 2:] - 4 * gray[1:-1, 1:-1]))
+        return w * h, lap_var, f"{w}x{h}"
+
+def estimate_noise(image_path):
+    """Estimate noise standard deviation using a Laplacian operator."""
+    try:
+        with Image.open(image_path) as img:
+            gray = np.array(img.convert("L"), dtype=np.float32)
+            # Apply Laplacian to find high-frequency components
+            laplacian = cv2.Laplacian(gray, cv2.CV_32F)
+            # Noise is estimated as the standard deviation of these high-frequency residuals
+            return float(np.std(laplacian))
+    except Exception:
+        return np.nan
+
+
+images_files = os.path.join('data', 'images') 
+
+def load_image(fname):
+    img_path = os.path.join(images_files, fname)
+
+    with Image.open(img_path) as img:
+        rgb_img = img.convert('RGB')
+
+    return rgb_img
+
+def _extract_features(output, attr_name: str) -> torch.Tensor:
+    """Extract and L2-normalize a feature tensor from a Tensor or HuggingFace output."""
+    if isinstance(output, torch.Tensor):
+        feats = output
+    elif hasattr(output, attr_name) and getattr(output, attr_name) is not None:
+        feats = getattr(output, attr_name)
+    elif hasattr(output, "pooler_output") and output.pooler_output is not None:
+        feats = output.pooler_output
+    else:
+        feats = output[0]
+    feats = feats.float()
+    return feats / feats.norm(dim=-1, keepdim=True).clamp(min=1e-12)
+
+def _load_rgb(path: Path) -> Image.Image:
+    """Open an image inside a context manager so file descriptors close immediately."""
+    with Image.open(path) as img:
+        return img.convert("RGB")
+
+MODEL_ID = "openai/clip-vit-base-patch32"
+PROMPT_TEMPLATE = "a photo of a {}"
+CONF_THRESHOLD = 0.86  # Minimum confidence for CLIP to flag a mismatch
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+BATCH_SIZE = 128 if DEVICE.type == "cuda" else 32
+
+AUDIT_DIR = Path("clip_label_audit")
+AUDIT_DIR.mkdir(exist_ok=True)
+EMB_PATH = AUDIT_DIR / "clip_image_embeddings.npz"
+
