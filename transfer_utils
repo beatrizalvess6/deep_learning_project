@@ -1,5 +1,5 @@
 import keras
-import layers
+from keras import layers
 import tensorflow as tf
 
 def build_model(arch, dropout, image_size, num_classes):
