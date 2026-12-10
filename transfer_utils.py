@@ -91,7 +91,7 @@ def plot_history(history, title, filename):
     plt.savefig(filename, dpi=300, bbox_inches="tight")
     plt.show()
 
-def make_tf_dataset(dataframe, training, class_weights, batch):
+def make_tf_dataset(dataframe, training, class_weights, batch, image_size):
 
     paths = dataframe['path'].values
     ids = dataframe['encoded_id'].values.astype('int32')
@@ -102,10 +102,16 @@ def make_tf_dataset(dataframe, training, class_weights, batch):
         dataset = dataset.shuffle(len(dataframe), seed = 42, reshuffle_each_iteration = True)
 
     def _map(path, id): # the _ symbolises an internal function
-        x = load_image(path)
+        x = load_image(path, image_size)
 
         if training:
             return x, id, tf.gather(class_weights, id)
         return x, id
 
     return dataset.map(_map, num_parallel_calls = tf.data.AUTOTUNE).batch(batch).prefetch(tf.data.AUTOTUNE)
+
+def load_image(path, image_size):
+
+    image = tf.io.decode_jpeg(tf.io.read_file(path), channels = 3) # since we have RBG images, there are 3 channels
+    image = tf.image.resize(image, (image_size, image_size), method = 'bicubic')
+    return tf.clip_by_value(image, 0.0, 255.0)
