@@ -1,6 +1,7 @@
 import keras
 from keras import layers
 import tensorflow as tf
+import matplotlib.pyplot as plt
 
 def build_model(arch, dropout, image_size, num_classes):
     shape = (image_size, image_size, 3)
