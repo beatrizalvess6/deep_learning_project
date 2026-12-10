@@ -5,8 +5,8 @@ from pathlib import Path
 notebook_folder = Path(".")
 
 notebook_files = [
-    "merged_1_4.ipynb",
-    "transfer_learning_aug.ipynb"
+    "merged_1_5.ipynb",
+    "model_evaluation.ipynb"
 ]
 
 merged_notebook = nbformat.v4.new_notebook()
@@ -24,7 +24,7 @@ for filename in notebook_files:
 
     merged_notebook.cells.extend(notebook.cells)
 
-output_path = notebook_folder / "merged_1_5.ipynb"
+output_path = notebook_folder / "final_notebook.ipynb"
 
 nbformat.write(merged_notebook, output_path)
 
